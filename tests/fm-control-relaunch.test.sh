@@ -1169,6 +1169,49 @@ test_account_list_relaunch_refusals_happen_before_stop() {
   pass "fm-control relaunch: undeclared, newline-split, signed-out, unrecorded, retired, and wrong-runner accounts refuse before the old agent stops"
 }
 
+test_proxy_account_pin_follows_relaunch_and_refuses_before_stop() {
+  local dir out rc id=rl-acct-proxy pid port n=0 key=sk-relaunch-proxy-9e2f
+  dir=$(new_case acct-proxy "$id")
+  add_ship_task "$dir" "$id" claude
+  make_claude_auth_stub "$dir"
+  mkdir -p "$dir/home/config" "$dir/pool"
+  printf '%s\n' "$key" > "$dir/client-key"
+  chmod 600 "$dir/client-key"
+  python3 -c '
+import http.server, os, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1] + ".tmp", "w").write(str(srv.server_address[1]))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+srv.serve_forever()
+' "$dir/proxy-port" &
+  pid=$!
+  while [ ! -s "$dir/proxy-port" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  port=$(cat "$dir/proxy-port") || fail "the fake proxy did not start"
+  printf '%s\nbase-url http://127.0.0.1:%s\nkey-file %s\n' "$dir/pool" "$port" "$dir/client-key" > "$dir/home/config/claude-account"
+  out=$(run_control "$dir" "$id" relaunch --note "proxy pin"); rc=$?
+  expect_code 0 "$rc" "a relaunch under an answering proxy pin should succeed"$'\n'"$out"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/pool (proxy)" ] || fail "the relaunched record should carry the proxy pin"
+  assert_contains "$(cat "$dir/fake/literal")" "ANTHROPIC_BASE_URL='http://127.0.0.1:$port'" \
+    "the replacement should launch through the proxy"
+  assert_not_contains "$(cat "$dir/fake/literal")$out$(cat "$dir/home/state/$id.meta")" "$key" \
+    "the relaunch must not carry the key in its launch, output, or record"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  cp "$dir/home/state/$id.meta" "$dir/meta-before"
+  : > "$dir/fake/literal"
+  out=$(run_control "$dir" "$id" relaunch --note "proxy down"); rc=$?
+  expect_code 1 "$rc" "a relaunch under a silent proxy must refuse"
+  assert_contains "$out" "which did not answer" "the refusal should say the proxy did not answer"
+  [ ! -s "$dir/fake/literal" ] || fail "a silent proxy must refuse before any lifecycle input is sent"
+  cmp -s "$dir/meta-before" "$dir/home/state/$id.meta" || fail "a refused relaunch must leave the task record untouched"
+  pass "fm-control relaunch: a proxy pin follows the relaunch and a silent proxy refuses before the old agent stops"
+}
+
 test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop() {
   local dir out rc id=rl-sm-acct harness file variable pin
   for harness in claude pi; do
@@ -3281,6 +3324,7 @@ test_worker_account_pin_follows_the_relaunch
 test_account_list_relaunch_reuses_the_recorded_account
 test_account_list_relaunch_moves_only_on_explicit_account
 test_account_list_relaunch_refusals_happen_before_stop
+test_proxy_account_pin_follows_relaunch_and_refuses_before_stop
 test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop
 test_pi_exclude_tools_follow_the_relaunch
 test_claude_exclude_tools_follow_the_relaunch

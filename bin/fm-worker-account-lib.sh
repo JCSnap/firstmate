@@ -22,6 +22,13 @@
 # one absolute path to an existing readable, searchable directory. Firstmate
 # never copies credentials or changes a global login.
 #
+# A Claude pin may instead route through an Anthropic-compatible proxy, such
+# as a CLIProxyAPI account pool: line 1 is still the root, line 2 is
+# `base-url <http(s) url>`, and line 3 is `key-file <absolute path>`. The
+# launch sets ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH=true, and a /bin/sh
+# wrapper reads ANTHROPIC_AUTH_TOKEN from the key file just before it execs
+# the worker, so the key never enters argv, the launch file, or a record.
+#
 # A Pi root can hold several provider identities, so config/pi-account names
 # the root on line 1 and the providers that home may spend on line 2,
 # separated by spaces. A pinned Pi launch must name its provider explicitly as
@@ -35,7 +42,7 @@
 # leading CLAUDE_CONFIG_DIR or shed-credential assignment would override the
 # pin; a home with config/claude-account refuses such a command.
 #
-# The sign-in check asks the runner itself, with only HOME, PATH, TMPDIR,
+# The sign-in check asks the runner itself (a proxy pin replaces it, below), with only HOME, PATH, TMPDIR,
 # USER, LOGNAME, and the selected root in its environment, so a credential
 # variable left in the caller cannot answer for a root that has no login:
 #   Claude: `claude auth status`, which exits 0 only when signed in.
@@ -47,6 +54,10 @@
 #           a root can authenticate; a row whose provider column is exactly
 #           <p> passes. --no-refresh keeps the check from rewriting a root's
 #           tokens while other workers use them.
+# A Claude proxy pin instead requires the key file to be a non-empty regular
+# file, not a symlink, with mode 600 or 400, and the proxy
+# to answer an HTTP request at base-url within
+# FM_WORKER_ACCOUNT_PROXY_SECONDS; the probe never sends the key.
 # A pinned Claude launch also unsets the environment credentials Claude ranks
 # above the root's stored login, so an ambient API key or token cannot outrank
 # the pin. Pi ranks a root's stored credentials above environment variables,
@@ -71,6 +82,7 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-timeout-lib.sh"
 
 FM_WORKER_ACCOUNT_CHECK_SECONDS=${FM_WORKER_ACCOUNT_CHECK_SECONDS:-30}
+FM_WORKER_ACCOUNT_PROXY_SECONDS=${FM_WORKER_ACCOUNT_PROXY_SECONDS:-5}
 
 # Credentials Claude Code ranks above the /login stored in its config root
 # (code.claude.com/docs/en/authentication, "Authentication precedence"; the
@@ -90,7 +102,8 @@ fm_worker_account_file() {
 
 # fm_worker_account_read <harness> <file>
 # Prints "declared<TAB>providers" for a valid pin, where declared is
-# `ordinary` or the absolute path and providers is empty for Claude. The final
+# `ordinary` or the absolute path and providers is, for Claude, empty or a
+# proxy pin's "base-url<TAB>key-file". The final
 # newline is optional; any other control byte, including a CR, is malformed.
 # Parses bytes before the shell can drop NULs or trailing newlines; paths are
 # literal, never shell expressions. Returns 0 on success, 3 when the file does
@@ -108,8 +121,8 @@ fm_worker_account_read() {
     open(my $fh, "<", $f) or exit 5;
     my $body = do { local $/; <$fh> } // "";
     if ($harness eq "claude") {
-      $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*)\n?\z/ or exit 6;
-      print $1, "\t";
+      $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*)(?:\nbase-url (https?:\/\/[^\x00-\x20\x7f]+)\nkey-file (\/[^\x00-\x1f\x7f]*))?\n?\z/ or exit 6;
+      print $1, "\t", (defined $2 ? "$2\t$3" : "");
     } else {
       $body =~ /\A(ordinary|\/[^\x00-\x1f\x7f]*)\n([A-Za-z0-9][A-Za-z0-9._-]*(?: +[A-Za-z0-9][A-Za-z0-9._-]*)*)\n?\z/ or exit 6;
       print $1, "\t", $2;
@@ -139,7 +152,8 @@ fm_worker_account_config() {
 }
 
 # fm_worker_account_resolve <harness> <config-dir> <setting>
-# Prints "declared<TAB>root<TAB>providers" for a valid pin, where root is the
+# Prints "declared<TAB>root<TAB>providers" for a valid pin (providers as
+# fm_worker_account_read prints them), where root is the
 # directory the launch selects (empty for ordinary Claude, meaning
 # CLAUDE_CONFIG_DIR unset). Prints nothing and returns 0 when the runner is
 # not pinnable or the home has no pin. On refusal prints one error naming the
@@ -162,7 +176,7 @@ fm_worker_account_resolve() {
     if [ "$file" = pi-account ]; then
       echo "error: $setting must hold 'ordinary' or one absolute path on line 1 and the providers this home may spend on line 2, separated by spaces, with no other lines or control characters: $cfg" >&2
     else
-      echo "error: $setting must hold 'ordinary' or one absolute path on a single line with no control characters: $cfg" >&2
+      echo "error: $setting must hold 'ordinary' or one absolute path on line 1, optionally followed by 'base-url <http(s) url>' and 'key-file <absolute path>' lines for a proxy, with no other lines or control characters: $cfg" >&2
     fi
     return 1
     ;;
@@ -330,18 +344,48 @@ fm_worker_account_request_valid() {
   esac
 }
 
+# fm_worker_account_proxy_check <base-url> <key-file> <setting>
+# The Claude proxy pin's replacement for the sign-in check. Returns 0 only when
+# the key file is safe to read and the proxy answers; otherwise prints one
+# error naming the fix and returns 1. The probe sends no key.
+fm_worker_account_proxy_check() {
+  local base_url=$1 key_file=$2 setting=$3 mode
+  if [ -L "$key_file" ] || [ ! -f "$key_file" ] || [ ! -r "$key_file" ] || [ ! -s "$key_file" ]; then
+    echo "error: $setting names key-file $key_file, which must be a readable, non-empty regular file and not a symlink; restore the proxy client key there, or change the pin" >&2
+    return 1
+  fi
+  mode=$(perl -e 'my @s = lstat $ARGV[0] or exit 1; printf "%04o\n", $s[2] & 07777' -- "$key_file") || mode=unknown
+  case "$mode" in
+  0[46]00) ;;
+  *)
+    echo "error: $setting names key-file $key_file with mode $mode; it must be 600 or stricter (chmod 600 $key_file)" >&2
+    return 1
+    ;;
+  esac
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "error: $setting pins Claude workers to the proxy at $base_url, and checking that it answers needs curl on PATH" >&2
+    return 1
+  fi
+  if ! curl -q -s -o /dev/null --max-time "$FM_WORKER_ACCOUNT_PROXY_SECONDS" --url "$base_url" </dev/null; then
+    echo "error: $setting pins Claude workers to the proxy at $base_url, which did not answer within ${FM_WORKER_ACCOUNT_PROXY_SECONDS}s; start the proxy service or reconnect the tunnel that serves it, or change the pin" >&2
+    return 1
+  fi
+}
+
 # fm_worker_account_select <harness> <config-dir> <model> <executable> [<raw-command>] [<secondmate-id>] [<account>]
 # The whole launch-time decision. Prints nothing for an unpinned runner, so
 # the caller keeps today's launch unchanged. For a pinned one, or a Claude
 # ship or scout launching on a declared config/claude-accounts entry named by
-# <account>, prints "declared<TAB>root<TAB>provider", where provider is the
-# Pi launch model's own (empty for Claude), after the model guard and the
-# sign-in check pass. On refusal prints one error and returns 1.
+# <account>, prints "declared<TAB>root<TAB>provider<TAB>base-url<TAB>key-file",
+# where provider is the Pi launch model's own (empty for Claude) and the last
+# two are a Claude proxy pin's (empty otherwise), after the model guard and the
+# sign-in or proxy check pass. On refusal prints one error and returns 1.
 # bin/fm-spawn.sh runs it before any endpoint exists, and bin/fm-control.sh
 # before a relaunch stops the live agent.
 fm_worker_account_select() {
   local harness=$1 config=$2 model=$3 executable=$4 raw=${5:-} mate=${6:-} account=${7:-}
   local selection declared root providers word provider='' selected_config setting listed count
+  local base_url='' key_file='' overrides
   fm_worker_account_request_valid "$account" || return 1
   if [ -n "$account" ] && [ "$harness" != claude ]; then
     echo "error: --account names one of config/claude-accounts and applies to Claude workers only, not $harness" >&2
@@ -403,10 +447,16 @@ fm_worker_account_select() {
     root=${root%%$'\t'*}
   fi
   if [ "$harness" = claude ]; then
+    overrides="CLAUDE_CONFIG_DIR $FM_WORKER_ACCOUNT_CLAUDE_SHED"
+    if [ -n "$providers" ]; then
+      base_url=${providers%%$'\t'*}
+      key_file=${providers#*$'\t'}
+      overrides="$overrides ANTHROPIC_BASE_URL"
+    fi
     for word in $raw; do
       case "$word" in
       [A-Za-z_]*=*)
-        case " CLAUDE_CONFIG_DIR $FM_WORKER_ACCOUNT_CLAUDE_SHED " in
+        case " $overrides " in
         *" ${word%%=*} "*)
           echo "error: $setting pins Claude workers, but the raw launch command sets ${word%%=*}, which would override the pinned account; remove ${word%%=*} from the raw command, or change or remove $setting" >&2
           return 1
@@ -433,8 +483,12 @@ fm_worker_account_select() {
       ;;
     esac
   fi
-  fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
-  printf '%s\t%s\t%s\n' "$declared" "$root" "$provider"
+  if [ -n "$base_url" ]; then
+    fm_worker_account_proxy_check "$base_url" "$key_file" "$setting" || return 1
+  else
+    fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$declared" "$root" "$provider" "$base_url" "$key_file"
 }
 
 # fm_worker_account_claude_shed
@@ -447,4 +501,16 @@ fm_worker_account_claude_shed() {
     prefix="$prefix -u $var"
   done
   printf '%s\n' "$prefix"
+}
+
+# fm_worker_account_claude_proxy_exec
+# Prints the launch fragment a Claude proxy pin places between the shed
+# prefix's assignments and the worker command; the caller appends the quoted
+# key-file path. It reads ANTHROPIC_AUTH_TOKEN from that file inside the
+# wrapper shell, after `env` has shed the ambient one, then execs `env` on the
+# rest so the worker's own leading assignments still apply. The fragment is one
+# single-quoted word with no quote or backslash inside, so every pane shell,
+# fish included, passes it through verbatim.
+fm_worker_account_claude_proxy_exec() {
+  printf '%s\n' "/bin/sh -c 'ANTHROPIC_AUTH_TOKEN=\$(cat -- \"\$0\") && [ -n \"\$ANTHROPIC_AUTH_TOKEN\" ] || { echo \"error: cannot read the Claude proxy key file \$0\" >&2; exit 1; }; export ANTHROPIC_AUTH_TOKEN; exec env \"\$@\"'"
 }

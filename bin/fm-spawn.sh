@@ -506,7 +506,8 @@
 #   command, and relaunch - to the declared account root, and the spawn
 #   refuses before any endpoint, worktree, or record exists when the file is
 #   malformed, the root is unusable, or the runner's own check says it is not
-#   signed in. A pinned Claude launch sheds the environment credentials Claude
+#   signed in (a Claude proxy pin instead needs a safe key file and an
+#   answering proxy). A pinned Claude launch sheds the environment credentials Claude
 #   ranks above the root's login; a pinned Pi launch needs --model
 #   <provider>/<id> for a declared provider and also carries --provider, and a
 #   raw Pi command refuses. The pin is recorded as account= (and Pi's
@@ -3540,9 +3541,15 @@ if [ "$RELAUNCH" -eq 1 ]; then
 fi
 WORKER_ACCOUNT=$(fm_worker_account_select "$HARNESS" "$CONFIG" "$MODEL" "${PI_BIN:-$HARNESS}" "$RAW_COMMAND" "$WORKER_ACCOUNT_MATE" "$WORKER_ACCOUNT_REQUEST") || exit 1
 WORKER_ACCOUNT_DECLARED=${WORKER_ACCOUNT%%$'\t'*}
-WORKER_ACCOUNT_ROOT=${WORKER_ACCOUNT#*$'\t'}
-WORKER_ACCOUNT_PROVIDER=${WORKER_ACCOUNT_ROOT#*$'\t'}
-WORKER_ACCOUNT_ROOT=${WORKER_ACCOUNT_ROOT%%$'\t'*}
+WORKER_ACCOUNT_REST=${WORKER_ACCOUNT#*$'\t'}
+WORKER_ACCOUNT_ROOT=${WORKER_ACCOUNT_REST%%$'\t'*}
+WORKER_ACCOUNT_REST=${WORKER_ACCOUNT_REST#*$'\t'}
+WORKER_ACCOUNT_PROVIDER=${WORKER_ACCOUNT_REST%%$'\t'*}
+WORKER_ACCOUNT_REST=${WORKER_ACCOUNT_REST#*$'\t'}
+WORKER_ACCOUNT_BASE_URL=${WORKER_ACCOUNT_REST%%$'\t'*}
+WORKER_ACCOUNT_KEY_FILE=${WORKER_ACCOUNT_REST#*$'\t'}
+# A proxy pin records only its root, never the URL or key file.
+[ -z "$WORKER_ACCOUNT_BASE_URL" ] || WORKER_ACCOUNT_DECLARED="$WORKER_ACCOUNT_DECLARED (proxy)"
 # T3 starts the agent itself, at full access, with its provider instance's own
 # account and environment, so a launch setting only a Firstmate-built command
 # line can apply refuses here instead of being silently widened or dropped.
@@ -7699,6 +7706,9 @@ esac
 if [ -n "$WORKER_ACCOUNT" ]; then
   case "$HARNESS" in
   claude)
+    if [ -n "$WORKER_ACCOUNT_BASE_URL" ]; then
+      LAUNCH="ANTHROPIC_BASE_URL=$(shell_quote "$WORKER_ACCOUNT_BASE_URL") ENABLE_TOOL_SEARCH=true $(fm_worker_account_claude_proxy_exec) $(shell_quote "$WORKER_ACCOUNT_KEY_FILE") $LAUNCH"
+    fi
     if [ -n "$WORKER_ACCOUNT_ROOT" ]; then
       LAUNCH="$(fm_worker_account_claude_shed) CLAUDE_CONFIG_DIR=$(shell_quote "$WORKER_ACCOUNT_ROOT") $LAUNCH"
     else
