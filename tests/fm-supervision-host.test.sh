@@ -228,6 +228,98 @@ test_attended_main_only_close_passes_straight_to_main() {
   pass "host: an attended decision close stays main's exactly as the plain arm delivers it"
 }
 
+# A decision stays open, so later signals for that task are main-only. Main
+# drains the decision, then the next host parks: a working line waits for
+# main's next real wake instead of opening a main turn, stays queued, and the
+# done line that does wake main presents both (bin/fm-wake-defer-lib.sh).
+deferral_fixture() {  # <home>
+  FM_SUPERVISION_HOST_DEFER_SECONDS=${DEFERRAL_BOUND:-3600} start_host "$1"
+  wait_until 150 watcher_live "$1" || fail "deferral: the host never started a watcher cycle"
+  append_status "$1" 'which export format?' needs-decision
+  wait_until_deadline 60 host_exited "$1" || fail "deferral: the decision close did not reach main: $(cat "$1/state/.supervision-host.log")"
+  main_drain_and_ack "$1"
+  FM_SUPERVISION_HOST_DEFER_SECONDS=${DEFERRAL_BOUND:-3600} start_host "$1"
+  wait_until 150 watcher_live "$1" || fail "deferral: the second host never started a watcher cycle"
+  append_status "$1" 'routine step under the open decision'
+  wait_until 250 grep -qs '	deferred	' "$1/state/.supervision-host.log" \
+    || fail "deferral: the routine close was not deferred: $(cat "$1/state/.supervision-host.log")"
+}
+
+test_routine_main_only_close_waits_for_main_next_wake() {
+  local home drained pid
+  home=$(make_home attended-deferral attended)
+  deferral_fixture "$home"
+  sleep 2
+  host_exited "$home" && fail "deferral: the host handed a routine close to main: $(cat "$home/host.out")"
+  [ "$(engine_calls "$home")" -eq 0 ] || fail "deferral: the engine took a decision-owned close"
+  assert_grep 'demo.status' "$home/state/.wake-queue" "the deferred row must stay queued for main"
+  watcher_live "$home" || fail "deferral: no live watcher while the host holds the deferred row"
+  pid=$(cat "$home/state/.watch.lock/pid")
+  sleep 3
+  [ "$(cat "$home/state/.watch.lock/pid" 2>/dev/null)" = "$pid" ] \
+    || fail "deferral: the successor resurfaced the deferred row in a loop: $(cat "$home/state/.supervision-host.log")"
+  [ "$(grep -c '	deferred	' "$home/state/.supervision-host.log")" -eq 1 ] \
+    || fail "deferral: the deferred row was resurfaced: $(cat "$home/state/.supervision-host.log")"
+  append_status "$home" 'export shipped' 'done'
+  wait_until_deadline 60 host_exited "$home" || fail "deferral: the done close did not reach main: $(cat "$home/state/.supervision-host.log")"
+  assert_re '^signal: .*demo.status' "$home/host.out" "the done close must reach main as the arm printed it"
+  drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" 2>&1)
+  assert_contains "$drained" "routine step under the open decision" "main's drain must present the deferred line"
+  assert_contains "$drained" "export shipped" "main's drain must present the line that woke it"
+  pass "host: a routine main-only close waits for main's next real wake, and that wake's drain presents it"
+}
+
+# The engine's handled turn leaves the deferred row queued for main, which is
+# what used to resurface it to main at once. The resurface is deferred too.
+test_engine_turn_beside_a_deferred_row_does_not_wake_main() {
+  local home
+  home=$(make_home attended-deferral-engine attended)
+  printf 'project=demo\nwindow=fm-other\nharness=claude\n' > "$home/state/other.meta"
+  deferral_fixture "$home"
+  printf 'working [at=%s]: %s\n' "$(date +%s)" 'unrelated routine step' >> "$home/state/other.status"
+  wait_until 250 handled_at_least "$home" 1 || fail "engine beside deferral: the routine signal was not handled: $(cat "$home/state/.supervision-host.log")"
+  wait_until 600 sh -c '[ -s "$1/host.rc" ] || grep -q "	deferred	.*	check: rearm-resurface" "$1/state/.supervision-host.log"' _ "$home" \
+    || fail "engine beside deferral: the handled turn never resurfaced the queued row: $(cat "$home/state/.supervision-host.log")"
+  host_exited "$home" && fail "engine beside deferral: the resurface reached main: $(cat "$home/host.out")"
+  sleep 4
+  [ "$(grep -c '	deferred	.*	check: rearm-resurface' "$home/state/.supervision-host.log")" -eq 1 ] \
+    || fail "engine beside deferral: the deferred resurface repeated in a loop: $(cat "$home/state/.supervision-host.log")"
+  host_exited "$home" && fail "engine beside deferral: the host exited after deferring: $(cat "$home/host.out")"
+  assert_grep 'demo.status' "$home/state/.wake-queue" "the deferred row must stay queued for main"
+  assert_no_grep 'other.status' "$home/state/.wake-queue" "the engine must have consumed its own row"
+  pass "host: an engine turn beside a deferred row does not resurface it to main"
+}
+
+test_deferred_wakes_fall_due_at_the_age_bound() {
+  local home drained
+  home=$(make_home attended-deferral-due attended)
+  local DEFERRAL_BOUND=6
+  deferral_fixture "$home"
+  wait_until_deadline 60 host_exited "$home" || fail "deferral due: the deferred wake never reached main: $(cat "$home/state/.supervision-host.log")"
+  assert_re '^supervision-host: deferred wakes are due - ' "$home/host.out" "the host must tell main the deferred wakes are due"
+  assert_re '	deferred-due	' "$home/state/.supervision-host.log" "the ledger must record the due exit"
+  drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" 2>&1)
+  assert_contains "$drained" "routine step under the open decision" "main's drain must present the deferred line once it falls due"
+  pass "host: deferred wakes reach main at the age bound with their rows intact"
+}
+
+test_deferral_off_passes_routine_main_only_close_to_main() {
+  local home
+  home=$(make_home attended-deferral-off attended)
+  start_host "$home"
+  wait_until 150 watcher_live "$home" || fail "deferral off: the host never started a watcher cycle"
+  append_status "$home" 'which export format?' needs-decision
+  wait_until_deadline 60 host_exited "$home" || fail "deferral off: the decision close did not reach main"
+  main_drain_and_ack "$home"
+  start_host "$home"
+  wait_until 150 watcher_live "$home" || fail "deferral off: the second host never started a watcher cycle"
+  append_status "$home" 'routine step under the open decision'
+  wait_until_deadline 60 host_exited "$home" || fail "deferral off: the routine close did not reach main: $(cat "$home/state/.supervision-host.log")"
+  assert_re '^signal: .*demo.status' "$home/host.out" "with deferral off the close must reach main"
+  assert_no_re '	deferred	' "$home/state/.supervision-host.log" "with deferral off nothing may be deferred"
+  pass "host: with deferral off a routine main-only close reaches main as before"
+}
+
 
 # The file is read at every wake (docs/configuration.md "Supervision host"), so
 # an off written while the host is parked sends the next attended close to main
@@ -925,6 +1017,10 @@ fm_test_run \
   test_captain_leaving_mid_turn_keeps_its_captain_outcome_for_the_return \
   test_quiet_record_without_its_daemon_is_a_present_captain \
   test_attended_main_only_close_passes_straight_to_main \
+  test_routine_main_only_close_waits_for_main_next_wake \
+  test_engine_turn_beside_a_deferred_row_does_not_wake_main \
+  test_deferred_wakes_fall_due_at_the_age_bound \
+  test_deferral_off_passes_routine_main_only_close_to_main \
   test_off_written_while_parked_passes_the_next_attended_close_to_main \
   test_main_only_pass_through_leaves_the_successor_watcher_running \
   test_attended_close_with_unidentified_main_session_passes_to_main \

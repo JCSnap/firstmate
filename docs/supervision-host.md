@@ -131,8 +131,21 @@ A handled wake with only routine outcomes never reaches main.
 A handled wake that recorded a captain outcome while the captain is still attended exits with one `supervision-host: branch-outcome:` line naming its store rows, without the close it handled; see [Captain outcomes](#captain-outcomes).
 A turn that fails hands its close to main with one `supervision-host:` line, as away.
 Main-only rows that share the queue with the branch's rows stay queued for main.
-The [handling-successor recovery contract](watcher-continuity.md#durable-queue-and-turn-end-backstop) guarantees that a main-only row appended after the predecessor closes, including before the successor initializes or while the host is parked, reaches main as a pass-through.
+The [handling-successor recovery contract](watcher-continuity.md#durable-queue-and-turn-end-backstop) guarantees that a main-only row appended after the predecessor closes, including before the successor initializes or while the host is parked, reaches main as a pass-through or, when it is routine, at main's next wake; see [Deferred routine wakes](#deferred-routine-wakes).
 The engine turn runs beside a captain who is present, so its guarded actions take the task leases that keep it and main off the same task.
+
+### Deferred routine wakes
+
+A main-only close that holds only routine news does not open a main turn.
+The host keeps it off main when the close is a signal or a `check: rearm-resurface` reminder and every queued row is a status signal whose unread lines are all working, paused, or resolved, or a bare turn end.
+Any other row or line wakes main at once, so decisions, blockers, finished or failed work, stale and check rows, and heartbeats are never held.
+[`bin/fm-wake-defer-lib.sh`](../bin/fm-wake-defer-lib.sh) is the one owner of that table.
+A deferred close is never dropped.
+Its rows stay in the durable queue, and main's next drain presents them with whatever woke it.
+The host parks on a verified successor and hands the recovery marker back as already announced, so that successor does not resurface the same rows.
+When the oldest queued row reaches the age bound (`FM_SUPERVISION_HOST_DEFER_SECONDS`, default 3600s), the host exits with one `supervision-host: deferred wakes are due` line, and main drains and handles them.
+A bound of 0 turns deferral off.
+If the host cannot verify the successor or confirm the hand-back, it passes the close to main as before.
 
 ### Away
 
@@ -454,9 +467,10 @@ Each arm owner's own suite covers its host mode against a stub host.
 | Test | What it covers |
 |---|---|
 | `tests/fm-supervision-host-drain.test.sh` | Report surface, dispatch entry, and the drain's `BRANCH OUTCOMES` section against the shared stub-engine fixtures. |
-| `tests/fm-supervision-host.test.sh` | Drives the real host against a stub engine for wakes, closes, the dialog mirror, and return outcomes, in both postures. |
+| `tests/fm-supervision-host.test.sh` | Drives the real host against a stub engine for wakes, closes, deferred routine wakes, the dialog mirror, and return outcomes, in both postures. |
 | `tests/fm-supervision-host-park.test.sh` | Latch, park boundary, compaction, and lock ownership against the same stub-engine fixtures. |
 | `tests/fm-supervision-host-hook.test.sh` | Claude Stop-hook re-arm, successor take-over, lost hand-back continuations, and guarded retry submission. |
+| `tests/fm-wake-defer.test.sh` | The deferral table: which main-only closes may wait for main, the age bound, and malformed input. |
 | `tests/fm-claude-stop-autoarm.test.sh` | The Claude arm owner's host mode against a stub host. |
 | `tests/fm-cursor-primary.test.sh` | The Cursor arm owner's host mode against a stub host. |
 | `tests/fm-pi-watch-extension.test.sh` | The OpenCode plugin's host mode against a stub host. |
