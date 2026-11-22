@@ -1163,6 +1163,10 @@ test_secondmate_claude_spawn_leaves_local_settings_untouched() {
   jq -e '.hooks.UserPromptSubmit and .feedbackDrafts == "off"' \
     "$state/$id.claude-settings.json" >/dev/null \
     || fail "busy hooks were not written to the state settings file"
+  # A user-level editorMode of vim leaves the doorbell typed but unsubmitted,
+  # so a local or remote secondmate launch must pin the normal editor.
+  jq -e '.editorMode == "normal"' "$state/$id.claude-settings.json" >/dev/null \
+    || fail "claude secondmate settings did not pin the normal editor mode"
   pass "a claude secondmate spawn leaves an existing settings.local.json untouched"
 }
 
