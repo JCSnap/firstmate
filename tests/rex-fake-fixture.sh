@@ -32,6 +32,8 @@
 # a `send` into a block makes that block's `process`
 # read report the harness named by fake/harness as the foreground program,
 # which is how a fixture remote host reads a launched mate as alive.
+# A `cd -- <path>` sent into a block moves that block's shell: its default
+# `process` read then reports <path> as the foreground cwd.
 
 # write_rex_fake_cli <bin-path> <D-assignment-line>
 write_rex_fake_cli() {
@@ -180,7 +182,8 @@ case "$cmd:$sub" in
           h=$(cat "$D/harness" 2>/dev/null || printf 'codex')
           printf '{"foreground":{"pid":4242,"name":"%s","path":"/usr/bin/%s","argv0":"%s","cwd":"/tmp"},"ancestors":[{"pid":99,"name":"bash"}],"last_exit":null}\n' "$h" "$h" "$h"
         else
-          printf '{"foreground":{"pid":%s,"name":"zsh","path":"/bin/zsh","argv0":"-zsh","cwd":"/tmp"},"ancestors":[],"last_exit":null}\n' "${FM_REX_FAKE_DEAD_PID:-99999999}"
+          printf '{"foreground":{"pid":%s,"name":"zsh","path":"/bin/zsh","argv0":"-zsh","cwd":"%s"},"ancestors":[],"last_exit":null}\n' \
+            "${FM_REX_FAKE_DEAD_PID:-99999999}" "$(cat "$D/cwd/$u" 2>/dev/null || printf /tmp)"
         fi ;;
       program_status)
         if [ -f "$D/status/$u.json" ]; then cat "$D/status/$u.json"; else printf '{"records":[]}\n'; fi ;;
@@ -204,6 +207,9 @@ case "$cmd:$sub" in
     has_block "$sid" "$bid" || notfound "block"
     [ -n "$p0" ] || exit 2
     printf '%s\n' "$p0" >>"$D/sent"
+    case "$p0" in
+      'cd -- '*) c=${p0#cd -- }; c=${c#\'}; c=${c%\'}; mkdir -p "$D/cwd"; printf '%s' "$c" > "$D/cwd/${bid#block:}" ;;
+    esac
     [ ! -f "$D/agent-on-send" ] || printf '%s\n' "$bid" >> "$D/agent-blocks" ;;
   send-key:)
     has_block "$sid" "$bid" || notfound "block"

@@ -5467,6 +5467,40 @@ test_leaked_tasktmp_process_is_reaped() {
   pass "a leaked descendant process rooted under the task's per-task tasktmp is reaped by teardown too"
 }
 
+# A worker spawned with the interactive `treehouse get` runs in a Treehouse
+# subshell. When it ends, Treehouse resets the slot from a process of its own
+# that runs in the slot. The reap must let that return finish, not kill it
+# halfway. The stand-in owner carries Treehouse's argv[0]; its "return" writes
+# a marker only if nothing killed it.
+test_running_treehouse_return_finishes_before_the_reap() {
+  local case_dir rc owner
+  case_dir=$(make_case treehouse-return-settles)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+
+  # shellcheck disable=SC2016 # Expanded by the stand-in owner.
+  ( cd "$case_dir" && exec -a treehouse bash -c '
+      ( cd "$1" && exec sleep 300 ) &
+      wait "$!"
+      cd "$1" && sleep 2 && printf returned > "$2"
+    ' treehouse "$case_dir/wt" "$case_dir/returned" ) &
+  owner=$!
+  disown
+  sleep 0.5
+  kill -0 "$owner" 2>/dev/null || fail "treehouse-return-settles: setup owner did not start"
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  kill -KILL "$owner" 2>/dev/null || true
+  expect_code 0 "$rc" "treehouse-return-settles: teardown should still succeed"$'\n'"$(cat "$case_dir/stderr")"
+  assert_grep "waiting for Treehouse to return" "$case_dir/stderr" \
+    "treehouse-return-settles: teardown did not wait for the running Treehouse return"
+  [ -e "$case_dir/returned" ] \
+    || fail "treehouse-return-settles: the reap killed the Treehouse return before it finished"
+  pass "a running Treehouse return finishes before teardown reaps the slot's processes"
+}
+
 test_lsof_absent_reaps_tmux_process_group() {
   local case_dir rc pid path_without_lsof
   case_dir=$(make_case lsof-absent-process-group-reap)
@@ -6758,6 +6792,7 @@ test_another_branchs_parked_run_is_never_touched
 test_own_autonomous_run_is_left_alone
 test_leaked_worktree_process_is_reaped
 test_leaked_tasktmp_process_is_reaped
+test_running_treehouse_return_finishes_before_the_reap
 test_lsof_absent_reaps_tmux_process_group
 test_lsof_error_refuses_before_removal
 test_reused_pid_identity_is_not_force_killed

@@ -2622,6 +2622,87 @@ EOF
   return 1
 }
 
+# True when <pid> runs Treehouse: its command name or its argv[0] has the
+# basename `treehouse`.
+pid_is_treehouse() {  # <pid>
+  local comm args
+  comm=$(ps -o comm= -p "$1" 2>/dev/null) || return 1
+  comm=$(fm_nm_trim "$comm")
+  [ "${comm##*/}" != treehouse ] || return 0
+  args=$(ps -o args= -p "$1" 2>/dev/null) || return 1
+  args=$(fm_nm_trim "$args")
+  args=${args%% *}
+  [ "${args##*/}" = treehouse ]
+}
+
+# A worker spawned with the interactive `treehouse get` runs in a Treehouse
+# subshell whose cwd is the slot. When that subshell ends, Treehouse detaches
+# the slot and resets it with `git read-tree --reset -u`, also run in the slot.
+# The reap would kill the subshell, then kill that reset halfway, which leaves
+# the files at the default branch while the index and HEAD keep the task commit. So end each such subshell here, let its
+# Treehouse parent finish the return, and only then reap. A leased slot has no
+# Treehouse parent and passes straight through. Returns 1 when Treehouse is
+# still running after FM_TEARDOWN_TREEHOUSE_RETURN_WAIT seconds; the copy and
+# every record stay intact for a retry.
+settle_treehouse_auto_return() {  # <dir>
+  local dir=$1 pid owner identity i waited=0
+  local wait_limit=${FM_TEARDOWN_TREEHOUSE_RETURN_WAIT:-120}
+  local -a owners=() owner_identities=() shells=() shell_identities=()
+  command -v lsof >/dev/null 2>&1 || return 0
+  task_pids_under_roots "$dir" || return 0
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    owner=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+    case "$owner" in ''|*[!0-9]*|0|1) continue ;; esac
+    pid_is_treehouse "$owner" || continue
+    if ! task_pid_list_contains "$(printf '%s\n' "${owners[@]}")" "$owner" &&
+      identity=$(task_process_identity "$owner"); then
+      owners+=("$owner")
+      owner_identities+=("$identity")
+    fi
+    # Treehouse's own git children finish the return; only the subshell ends.
+    if [ "$(ps -o comm= -p "$pid" 2>/dev/null | sed 's|.*/||; s/[[:space:]]*$//')" != git ] &&
+      identity=$(task_process_identity "$pid"); then
+      shells+=("$pid")
+      shell_identities+=("$identity")
+    fi
+  done <<EOF
+$TASK_PIDS
+EOF
+  [ "${#owners[@]}" -gt 0 ] || return 0
+  echo "teardown: waiting for Treehouse to return $dir for $ID before reaping its processes" >&2
+  # SIGHUP ends an interactive shell the way a closed pane does; a shell that
+  # ignores it is killed once the grace period has passed.
+  for i in "${!shells[@]}"; do
+    if task_process_identity_matches "${shells[$i]}" "${shell_identities[$i]}"; then
+      kill -HUP "${shells[$i]}" 2>/dev/null || true
+    fi
+  done
+  while :; do
+    owner=
+    for i in "${!owners[@]}"; do
+      if task_process_identity_matches "${owners[$i]}" "${owner_identities[$i]}"; then
+        owner=${owners[$i]}
+        break
+      fi
+    done
+    [ -n "$owner" ] || return 0
+    if [ "$waited" -ge "$wait_limit" ]; then
+      echo "REFUSED: Treehouse process $owner is still returning $dir for $ID after ${wait_limit}s; nothing was reaped or removed - re-run teardown once it finishes." >&2
+      return 1
+    fi
+    if [ "$waited" -eq 5 ]; then
+      for i in "${!shells[@]}"; do
+        if task_process_identity_matches "${shells[$i]}" "${shell_identities[$i]}"; then
+          kill -KILL "${shells[$i]}" 2>/dev/null || true
+        fi
+      done
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 require_orca_worktree_path_match() {
   local worktree_id=$1 inspected=$2 resolved inspected_abs resolved_abs
   resolved=$(fm_backend_worktree_path orca "$worktree_id") || {
@@ -3977,6 +4058,12 @@ if [ "$BACKEND" = herdr ]; then
   fi
 fi
 
+# A Treehouse return the reap would cut short may hand the slot on, so the
+# ownership determination is refreshed once it has finished.
+if [ "$KIND" != secondmate ] && teardown_owns_worktree && [ -d "$WT" ]; then
+  settle_treehouse_auto_return "$WT" || exit 1
+  require_owned_task_worktree_slot || exit 1
+fi
 if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
 elif [ "$KIND" != secondmate ]; then
