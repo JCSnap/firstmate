@@ -28,6 +28,8 @@
 # hook runs in a genuine primary checkout, and this session holds the fleet
 # lock, so a home that opted out or never opted in, a crewmate worktree, and a
 # read-only second session write nothing and print nothing.
+# Each recorded captain entry also opens an ask in the captain-ask ledger, and
+# a Claude Stop runs the ledger's turn-end check (bin/fm-ask.sh owns both).
 #
 # FILE. $STATE/.host-mirror.jsonl, one JSON object per line:
 #   {"seq":N,"epoch":N,"key":"<main session>","id":"<source id>",
@@ -78,7 +80,8 @@
 #   fm-host-mirror.sh commit
 #   fm-host-mirror.sh check
 #   fm-host-mirror.sh verified <harness>
-# hook and commit always exit 0 and print nothing; feed exits 1 when
+# hook and commit always exit 0; hook prints only the Claude Stop block that
+# bin/fm-ask.sh stop-check may emit, and commit prints nothing; feed exits 1 when
 # the mirror is missing, could not be read, or holds an invalid entry, or the
 # main session cannot be identified, and prints nothing when there is nothing
 # to feed; check (bin/fm-afk-launch.sh quiet-check's mirror test) exits 1 when
@@ -232,6 +235,10 @@ append_entry() {  # <captain|main> <text> [<id>]
     return 1
   fi
   fm_lock_release "$LOCK"
+  # Every recorded captain prompt opens an ask in the ledger (bin/fm-ask.sh).
+  if [ "$tag" = captain ]; then
+    printf '%s' "$text" | "$SCRIPT_DIR/fm-ask.sh" open --key "$key" --mirror-seq "$seq" >/dev/null 2>&1 || true
+  fi
 }
 
 case "$1" in
@@ -267,6 +274,14 @@ case "$1" in
     TEXT=$(printf '%s\n' "$PARSED" | sed '1,2d')
     writer_in_scope || exit 0
     append_entry "$TAG" "$TEXT" "$ID"
+    # A Claude Stop ends the turn that received any new ask: the ask ledger
+    # may block once (bin/fm-ask.sh stop-check). A secondmate home never
+    # blocks, because its parent would read the held session as idle.
+    if [ "$2" = claude ] && [ "$TAG" = main ]; then
+      # shellcheck source=bin/fm-primary-scope-lib.sh
+      . "$SCRIPT_DIR/fm-primary-scope-lib.sh"
+      fm_root_is_secondmate_home "$FM_ROOT" || "$SCRIPT_DIR/fm-ask.sh" stop-check 2>/dev/null || true
+    fi
     exit 0
     ;;
   commit)

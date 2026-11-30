@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Steer a task by durable record: write the message into the task's steering
 # inbox and ring a constant doorbell through its backend endpoint, best-effort.
-# Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] <text...>
+# Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] [--ask <ask>[,<ask>...]] <text...>
 #   <target> may be an exact task id, a legacy fm-<id> task label resolved
 #   through this home's state/<id>.meta, or an explicit well-formed backend
 #   target. fm-send refuses unresolved guesses rather than falling back to a
@@ -153,6 +153,13 @@
 # FM_SEND_EXPECTED_REMOTE_HOST to require that sampled identity to still match
 # during the final locked remote-route validation; unset or empty guards do not
 # change ordinary sends.
+#
+# Captain-ask link: pass --ask <ask>[,<ask>...] (before the message) when this
+# steer is the outcome of open captain asks. After the durable enqueue, fm-send
+# links each ask to this steer's inbox record and pending-reply correlation
+# (bin/fm-ask.sh owns when that link counts as delivered). A send that fails
+# links nothing, and a link failure after delivery warns without changing the
+# exit status. A typed steer leaves no record, so it links nothing and says so.
 #
 # Decision closure (answerer-closes): pass --resolve-key <key> (repeatable,
 # before the message) when this send answers an open keyed needs-decision: or
@@ -517,6 +524,7 @@ fi
 # message exactly as before, so ordinary sends are byte-identical.
 RESOLVE_KEYS=
 FIRE_AND_FORGET_ID=
+ASK_IDS=
 fm_send_add_resolve_key() { # <key>
   local k=$1
   case "$k" in
@@ -558,6 +566,22 @@ while :; do
     }
     FIRE_AND_FORGET_ID=$2
     shift 2
+    ;;
+  --ask)
+    [ $# -ge 2 ] && [ -z "$ASK_IDS" ] || {
+      echo "error: --ask requires one ask id list, such as a12 or a12,a13" >&2
+      exit 1
+    }
+    ASK_IDS=$2
+    shift 2
+    ;;
+  --ask=*)
+    [ -z "$ASK_IDS" ] || {
+      echo "error: --ask requires one ask id list, such as a12 or a12,a13" >&2
+      exit 1
+    }
+    ASK_IDS=${1#--ask=}
+    shift
     ;;
   --fire-and-forget=*)
     [ -z "$FIRE_AND_FORGET_ID" ] || {
@@ -708,6 +732,21 @@ if [ -n "$FIRE_AND_FORGET_ID" ]; then
       exit 1
     }
 fi
+
+if [ -n "$ASK_IDS" ]; then
+  if [ -z "$TARGET_SELECTOR" ] || [ -z "$TARGET_META" ] || [ "${1:-}" = "--key" ]; then
+    echo "error: --ask needs a text steer to a task selector resolved through this home's metadata" >&2
+    exit 1
+  fi
+  "$SCRIPT_DIR/fm-ask.sh" exists "$ASK_IDS" || exit 1
+fi
+# Link the --ask asks to the steer just recorded (bin/fm-ask.sh). Delivery
+# already happened, so a failure only warns.
+fm_send_link_asks() {  # <task-id> <inbox-record or empty>
+  [ -n "$ASK_IDS" ] || return 0
+  "$SCRIPT_DIR/fm-ask.sh" link "$ASK_IDS" steer "$1" --record "$2" --corr "$PENDING_REPLY_CORR" ||
+    echo "warning: the steer was delivered, but asks $ASK_IDS were not linked to it; link them with bin/fm-ask.sh link (do not resend)" >&2
+}
 
 if [ -n "$RESOLVE_KEYS" ]; then
   if [ -z "$TARGET_SELECTOR" ] || [ -z "$TARGET_META" ]; then
@@ -1132,6 +1171,7 @@ else
       fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
       fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
     fi
+    fm_send_link_asks "$(fm_send_id_from_meta "$TARGET_META")" ""
     exit 0
   fi
   if [ "$INBOX_PLANE" = 1 ]; then
@@ -1247,7 +1287,11 @@ else
     2) echo "fm-send: doorbell did not reach $T; the steer is durably recorded at $INBOX_RECORD and $ring_retry" >&2 ;;
     3) echo "fm-send: doorbell not typed because the agent in $T has exited; the steer is durably recorded at $INBOX_RECORD for recovery (stuck-crewmate-recovery), and the watcher will not re-ring a dead pane" >&2 ;;
     esac
+    fm_send_link_asks "$INBOX_TASK_ID" "$INBOX_RECORD"
     exit 0
+  fi
+  if [ -n "$ASK_IDS" ]; then
+    echo "notice: asks $ASK_IDS were not linked: a typed steer leaves no durable record; link them with bin/fm-ask.sh link" >&2
   fi
   # Slash commands open a completion popup in some TUIs (verified on codex);
   # submitting too fast selects nothing, so give the popup time to settle before

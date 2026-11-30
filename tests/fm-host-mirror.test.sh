@@ -182,6 +182,28 @@ test_operational_foreign_and_unowned_input_is_dropped() {
   pass "mirror: operational input, a harness-started turn, a foreign host's payload, other events, and a session without the lock are never mirrored"
 }
 
+# Each recorded captain prompt opens an ask in the captain-ask ledger
+# (bin/fm-ask.sh), and the Claude Stop that ends its turn blocks once while the
+# ask is linked to nothing. Operational input opens no ask.
+test_captain_prompt_opens_an_ask_and_its_stop_blocks_once() {
+  local home
+  home=$(make_home asks)
+  as_session "$home" "$SAY"'
+    printf "%s" "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"\342\201\243FIRSTMATE_OP: v1 watcher: signal: demo.status\"}" \
+      | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook claude
+    say captain "add a cost chart to the dashboard" p1 > "$FM_HOME/prompt.out"
+    say main "on it" p1 > "$FM_HOME/stop1.out"
+    say main "still on it" p1 > "$FM_HOME/stop2.out"
+  ' || fail "a writer failed"
+  [ ! -s "$home/prompt.out" ] || fail "the prompt hook printed: $(cat "$home/prompt.out")"
+  assert_equals block "$(jq -r .decision "$home/stop1.out")" "the Stop after an unlinked ask must block"
+  assert_contains "$(jq -r .reason "$home/stop1.out")" "a1 [" "the block must name the ask"
+  assert_contains "$(jq -r .reason "$home/stop1.out")" "add a cost chart to the dashboard" "the block must carry the captain's words"
+  [ ! -s "$home/stop2.out" ] || fail "the next Stop blocked again for the same ask: $(cat "$home/stop2.out")"
+  assert_equals 1 "$(jq -s length "$home/data/asks.jsonl")" "only the captain's own prompt may open an ask"
+  pass "mirror: a captain prompt opens an ask, operational input does not, and its Stop blocks once"
+}
+
 # Dialog is recorded as said: a line ending in spaces, blank lines, and
 # indentation inside a message survive, and only the whitespace at the very
 # end of the message is trimmed.
@@ -318,6 +340,8 @@ test_a_failed_append_leaves_the_mirror_valid() {
   home=$(make_home failed-append)
   as_session "$home" "$SAY"'
     say captain "asked before the disk filled" p1
+    # Linked, so the Stop below has no ask block to print (bin/fm-ask.sh).
+    "$PRIMARY_ROOT/bin/fm-ask.sh" link a1 chat >/dev/null
     big=$(awk "BEGIN { for (i = 0; i < 3000; i++) printf \"z\" }")
     (ulimit -f 1; trap "" XFSZ; say main "$big" p1) > "$FM_HOME/full.out" 2>&1
     printf "%s\n" "$?" > "$FM_HOME/full.rc"
@@ -521,6 +545,7 @@ test_only_proven_writers_are_verified
 test_home_that_opted_out_is_untouched
 test_home_without_the_file_mirrors_only_claude
 test_operational_foreign_and_unowned_input_is_dropped
+test_captain_prompt_opens_an_ask_and_its_stop_blocks_once
 test_internal_whitespace_is_recorded_verbatim
 test_entries_are_deduplicated_and_capped
 test_a_different_reply_under_the_same_id_is_recorded

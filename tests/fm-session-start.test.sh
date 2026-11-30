@@ -2515,6 +2515,10 @@ FIXTURE
     printf 'done: status event 001\n' > "$home/state/orphan-0$i.status"
   done
   append_wake "$home/state" signal task-001 "done: queued before the re-emit" || fail "seed wake failed"
+  for i in $(seq 1 40); do
+    awk -v i="$i" 'BEGIN { printf "unlinked captain ask %02d", i; for (j = 0; j < 40; j++) printf " padding" }' \
+      | FM_HOME="$home" "$ROOT/bin/fm-ask.sh" open --key main-1 --mirror-seq "$i"
+  done
 
   normal=$(FM_FAKE_HARNESS_PID=$$ run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
   assert_not_contains "$normal" "RE-EMIT CUE" "a normal start printed the re-emit cue"
@@ -2541,6 +2545,8 @@ FIXTURE
   assert_contains "$reemit" "LOCK" "the re-emit dropped the lock result"
   assert_contains "$reemit" "done: queued before the re-emit" "the re-emit dropped the queued wake"
   assert_contains "$reemit" "WAKE_ACK_REQUIRED:" "the re-emit dropped the wake acknowledgement instruction"
+  assert_contains "$reemit" "unlinked captain ask 01" "the re-emit dropped the oldest unlinked ask"
+  assert_contains "$reemit" "more asks omitted" "the re-emit did not say how many unlinked asks it left out"
   for i in $(seq -w 1 20); do
     assert_contains "$reemit" "--- task-0$i ---" "the re-emit dropped the work-under-way identity task-0$i"
   done
@@ -2596,6 +2602,33 @@ EOF
   assert_contains "$reemit" "NEXT STEP" "--reemit dropped the closing reminder"
 
   pass "--reemit reprints the digest without repeating startup's mutating sweeps and still drains queued wakes"
+}
+
+# A captain ask held only in conversation memory is lost at compaction; the
+# ask ledger (bin/fm-ask.sh) keeps it, and the re-emit that follows a
+# compaction lists it until it is linked.
+test_reemit_lists_an_unlinked_ask_until_it_is_linked() {
+  local rec root home fakebin reemit
+  rec=$(new_world reemit-asks)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  printf 'add a cost chart to the dashboard' \
+    | FM_HOME="$home" "$ROOT/bin/fm-ask.sh" open --key main-1 --mirror-seq 1
+  reemit=$(FM_HOME="$home" FM_ROOT_OVERRIDE="$root" FM_FAKE_HARNESS_PID=$$ PATH="$fakebin:$BASE_PATH" \
+    env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
+    "$SESSION_START" --reemit)
+  assert_contains "$reemit" "UNLINKED ASKS" "the re-emit dropped the unlinked asks section"
+  assert_contains "$reemit" "add a cost chart to the dashboard" "the re-emit dropped the unlinked ask"
+
+  FM_HOME="$home" "$ROOT/bin/fm-ask.sh" link a1 chat || fail "linking the ask failed"
+  reemit=$(FM_HOME="$home" FM_ROOT_OVERRIDE="$root" FM_FAKE_HARNESS_PID=$$ PATH="$fakebin:$BASE_PATH" \
+    env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
+    "$SESSION_START" --reemit)
+  assert_not_contains "$reemit" "add a cost chart to the dashboard" "the re-emit still listed a linked ask"
+  pass "--reemit lists an unlinked captain ask until it is linked"
 }
 
 test_reemit_supervision_command_runs_from_a_home_path_with_a_space() {
@@ -3303,6 +3336,7 @@ test_runtime_bound_leaves_harness_ancestry_headroom
 test_codex_sessionstart_hook_chain_selects_the_codex_protocol
 test_reemit_skips_startup_sweeps_but_keeps_the_wake_drain
 test_reemit_fits_the_hook_output_cap_and_points_to_bulky_sections
+test_reemit_lists_an_unlinked_ask_until_it_is_linked
 test_reemit_supervision_command_runs_from_a_home_path_with_a_space
 test_agents_baseline_stays_at_true_start_and_reemits_on_every_drifted_pi_compact
 test_read_only_pi_compact_refreshes_against_its_own_session_identity

@@ -3,7 +3,8 @@
 # optionally acknowledge handled records,
 # annotate every unread line for validated signal status keys, surface unread
 # informational status lines, latest captain-facing statuses not covered by a
-# newer branch outcome, OPEN DECISIONS, captain-call record divergence, and on
+# newer branch outcome, OPEN DECISIONS, captain-call record divergence,
+# UNLINKED ASKS, and on
 # a supervision-host home the supervision session's new and unprocessed
 # outcomes (BRANCH OUTCOMES), then assert liveness.
 #
@@ -527,6 +528,21 @@ EOF
   printf 'OPEN DECISIONS: <key> is the [key=...] printed before the verb; a token inside a note is prose, not a key.\n' || return 1
 }
 
+# Print the UNLINKED ASKS section: every captain ask with no durable outcome
+# yet (bin/fm-ask.sh owns the ledger, what counts as open, and the section).
+# Main only, because captain dialog is main's. Like OPEN DECISIONS it prints on
+# every presenting drain, so the session-start digest and its compaction
+# re-emit carry it too, and an ask dropped from context comes back. Bounded and
+# silent: nothing prints when no ask is open, and a ledger failure never
+# changes the drain's exit status.
+print_unlinked_asks_section() {
+  local bound
+  [ "$ACTOR" = main ] || return 0
+  bound=${FM_DIVERGENCE_TIMEOUT:-20}
+  case "$bound" in ''|*[!0-9]*|0) bound=20 ;; esac
+  fm_run_timed "$bound" "$SCRIPT_DIR/fm-ask.sh" list 2>/dev/null || true
+}
+
 # Print the RECORD DIVERGENCE section: every captain call whose two records
 # contradict each other - the status log says a key was resolved outright while
 # the task held for the captain is still open. Nothing here closes anything; the
@@ -1014,6 +1030,7 @@ if [ ! -s "$FM_WAKE_QUEUE" ]; then
   DRAIN_LOCK_HELD=false
   (print_status_presentation) || true
   print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+  print_unlinked_asks_section
   if [ "$RECOVERY_ACK_REQUIRED" = true ]; then
     printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through 0 --recovery-generation %s\n' "${RECOVERY_MARKER_TOKEN##*:}" >&2
   fi
@@ -1036,6 +1053,7 @@ if [ "$ACTOR" = main ]; then
     DRAIN_LOCK_HELD=false
     (print_status_presentation) || true
     print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+  print_unlinked_asks_section
     assert_watcher_liveness
     exit "$BRANCH_OUTCOMES_RC"
   fi
@@ -1099,5 +1117,6 @@ printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --a
 
 (print_status_presentation "$RAW_ROWS") || true
 print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+print_unlinked_asks_section
 assert_watcher_liveness
 exit "$BRANCH_OUTCOMES_RC"
