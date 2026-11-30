@@ -37,6 +37,9 @@ fi
   printf 'ANTHROPIC_API_KEY=%s\n' "\${ANTHROPIC_API_KEY-unset}"
   printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "\${CLAUDE_CODE_OAUTH_TOKEN-unset}"
   printf 'CLAUDE_CODE_USE_BEDROCK=%s\n' "\${CLAUDE_CODE_USE_BEDROCK-unset}"
+  printf 'ANTHROPIC_BASE_URL=%s\n' "\${ANTHROPIC_BASE_URL-unset}"
+  printf 'ANTHROPIC_AUTH_TOKEN=%s\n' "\${ANTHROPIC_AUTH_TOKEN-unset}"
+  printf 'ENABLE_TOOL_SEARCH=%s\n' "\${ENABLE_TOOL_SEARCH-unset}"
 } > '$dir/claude-worker'
 SH
   cat > "$fakebin/pi" <<SH
@@ -133,6 +136,7 @@ run_pane() {
   env -i HOME="$HOME_DIR/user-home" PATH="$FAKEBIN:$PATH" TERM=xterm \
     CLAUDE_CONFIG_DIR="$CASE/ambient-claude" ANTHROPIC_API_KEY=ambient-pane-key \
     CLAUDE_CODE_OAUTH_TOKEN=ambient-pane-token CLAUDE_CODE_USE_BEDROCK=1 \
+    ANTHROPIC_AUTH_TOKEN=ambient-pane-auth ANTHROPIC_BASE_URL=http://ambient-pane.invalid \
     PI_CODING_AGENT_DIR="$CASE/ambient-pi" OPENAI_API_KEY=ambient-pane-openai \
     CODEX_HOME="$CASE/ambient-codex" CODEX_API_KEY=ambient-pane-codex-key CODEX_ACCESS_TOKEN=ambient-pane-codex-token \
     bash -c "$(cat "$CASE/launch.log")" || fail "the recorded launch failed in the synthetic pane"
@@ -652,6 +656,135 @@ test_account_list_secondmate_needs_its_own_pin() {
   pass "a list never chooses a secondmate's account: it needs its own pin and refuses --account"
 }
 
+# start_fake_proxy <dir>: an HTTP listener on a free loopback port that answers
+# every request with 404 and logs each request's headers. Sets PROXY_URL and
+# PROXY_PID.
+start_fake_proxy() {
+  local dir=$1 n=0
+  rm -f "$dir/proxy-port"
+  python3 -c '
+import http.server, sys
+log = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(log, "a") as f:
+            f.write(str(self.headers))
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(srv.server_address[1]))
+import os
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+srv.serve_forever()
+' "$dir/proxy-port" "$dir/proxy-requests" &
+  PROXY_PID=$!
+  while [ ! -s "$dir/proxy-port" ] && [ "$n" -lt 100 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  [ -s "$dir/proxy-port" ] || fail "the fake proxy did not start"
+  PROXY_URL="http://127.0.0.1:$(cat "$dir/proxy-port")"
+}
+
+stop_fake_proxy() {
+  [ -z "${PROXY_PID:-}" ] || { kill "$PROXY_PID" 2>/dev/null; wait "$PROXY_PID" 2>/dev/null; }
+  PROXY_PID=
+}
+
+PROXY_KEY=sk-proxy-secret-4c1d
+
+# proxy_pin <root>: writes a proxy pin for <root> through the fake proxy,
+# with its key file at $CASE/client-key.
+proxy_pin() {
+  printf '%s\n' "$PROXY_KEY" > "$CASE/client-key"
+  chmod 600 "$CASE/client-key"
+  printf '%s\nbase-url %s\nkey-file %s\n' "$1" "$PROXY_URL" "$CASE/client-key" > "$HOME_DIR/config/claude-account"
+}
+
+test_claude_proxy_pin_routes_through_the_proxy_without_recording_the_key() {
+  local out rc id=acct-proxy
+  new_case proxy-pin claude
+  start_fake_proxy "$CASE"
+  mkdir -p "$CASE/pool"
+  proxy_pin "$CASE/pool"
+  out=$(spawn_ship "$id"); rc=$?
+  expect_code 0 "$rc" "a Claude spawn pinned to an answering proxy should succeed: $out"
+  assert_contains "$out" "account=$CASE/pool (proxy)" "the spawn should report the pool root as a proxy pin"
+  assert_grep "account=$CASE/pool (proxy)" "$HOME_DIR/state/$id.meta" "the task record should carry the pool root as a proxy pin"
+  assert_absent "$CASE/claude-checks" "a proxy pin must not ask Claude whether the root is signed in"
+  assert_grep "Host: 127.0.0.1" "$CASE/proxy-requests" "the proxy check should reach the proxy"
+  assert_no_grep "$PROXY_KEY" "$CASE/proxy-requests" "the proxy check must not send the key"
+  assert_not_contains "$out" "$PROXY_KEY" "the spawn output must not carry the key"
+  assert_not_contains "$(cat "$CASE/launch.log")" "$PROXY_KEY" "the launch command must not carry the key"
+  ! grep -rlF -- "$PROXY_KEY" "$HOME_DIR/state" "$HOME_DIR/data" "$HOME_DIR/user-home" \
+    || fail "no task record, status line, or user store may carry the key"
+  run_pane
+  assert_grep "CLAUDE_CONFIG_DIR=$CASE/pool" "$CASE/claude-worker" "the worker should run under the pool root"
+  assert_grep "ANTHROPIC_BASE_URL=$PROXY_URL" "$CASE/claude-worker" "the worker should reach Claude through the proxy"
+  assert_grep "ANTHROPIC_AUTH_TOKEN=$PROXY_KEY" "$CASE/claude-worker" "the worker should authenticate with the key file's key"
+  assert_grep "ENABLE_TOOL_SEARCH=true" "$CASE/claude-worker" "the worker should enable tool search for the proxy"
+  assert_grep "ANTHROPIC_API_KEY=unset" "$CASE/claude-worker" "an ambient API key must not outrank the proxy pin"
+  assert_grep "CLAUDE_CODE_OAUTH_TOKEN=unset" "$CASE/claude-worker" "an ambient OAuth token must not outrank the proxy pin"
+  assert_grep "CLAUDE_CODE_USE_BEDROCK=unset" "$CASE/claude-worker" "an ambient cloud-provider switch must not outrank the proxy pin"
+  stop_fake_proxy
+  pass "a Claude proxy pin routes through the proxy, reads the key at launch, and records no key"
+}
+
+test_claude_proxy_pin_refusals() {
+  local out rc id=acct-proxy-bad n=0 body down_url
+  new_case proxy-refusals claude
+  start_fake_proxy "$CASE"
+  mkdir -p "$CASE/pool"
+  proxy_pin "$CASE/pool"
+  for body in \
+    "$CASE/pool"$'\n'"base-url $PROXY_URL" \
+    "$CASE/pool"$'\n'"key-file $CASE/client-key" \
+    "$CASE/pool"$'\n'"key-file $CASE/client-key"$'\n'"base-url $PROXY_URL" \
+    "$CASE/pool"$'\n'"base-url ftp://127.0.0.1"$'\n'"key-file $CASE/client-key" \
+    "$CASE/pool"$'\n'"base-url $PROXY_URL"$'\n'"key-file relative/key" \
+    "$CASE/pool"$'\n'"base-url $PROXY_URL"$'\n'"key-file $CASE/client-key"$'\n'"extra"; do
+    n=$((n + 1))
+    printf '%s\n' "$body" > "$HOME_DIR/config/claude-account"
+    out=$(spawn_ship "$id-$n"); rc=$?
+    expect_code 1 "$rc" "malformed proxy pin #$n must refuse"
+    assert_refused_before_launch "$id-$n" "$out" "config/claude-account must hold"
+  done
+  proxy_pin "$CASE/pool"
+  chmod 644 "$CASE/client-key"
+  out=$(spawn_ship "$id-mode"); rc=$?
+  expect_code 1 "$rc" "a group- or world-readable key file must refuse"
+  assert_refused_before_launch "$id-mode" "$out" "chmod 600 $CASE/client-key"
+  chmod 600 "$CASE/client-key"
+  mv "$CASE/client-key" "$CASE/real-key"
+  ln -s "$CASE/real-key" "$CASE/client-key"
+  out=$(spawn_ship "$id-link"); rc=$?
+  expect_code 1 "$rc" "a symlinked key file must refuse"
+  assert_refused_before_launch "$id-link" "$out" "not a symlink"
+  rm "$CASE/client-key"
+  out=$(spawn_ship "$id-missing"); rc=$?
+  expect_code 1 "$rc" "a missing key file must refuse"
+  assert_refused_before_launch "$id-missing" "$out" "restore the proxy client key"
+  proxy_pin "$CASE/pool"
+  down_url=$PROXY_URL
+  stop_fake_proxy
+  out=$(spawn_ship "$id-down"); rc=$?
+  expect_code 1 "$rc" "a proxy that does not answer must refuse"
+  assert_refused_before_launch "$id-down" "$out" "pins Claude workers to the proxy at $down_url, which did not answer"
+  assert_contains "$out" "reconnect the tunnel" "the refusal should name the fix"
+  assert_not_contains "$out" "$PROXY_KEY" "a refusal must not print the key"
+  start_fake_proxy "$CASE"
+  proxy_pin "$CASE/pool"
+  out=$(spawn_ship "$id-raw" --harness "ANTHROPIC_BASE_URL=http://other.invalid claude --print raw"); rc=$?
+  expect_code 1 "$rc" "a raw command overriding the proxy address must refuse"
+  assert_refused_before_launch "$id-raw" "$out" "the raw launch command sets ANTHROPIC_BASE_URL"
+  stop_fake_proxy
+  assert_absent "$CASE/claude-checks" "a proxy pin refusal must not run a sign-in check"
+  pass "malformed proxy pins, unsafe or missing key files, a silent proxy, and a raw address override refuse before launch"
+}
+
 # declare_codex_accounts <entry>...: the home's config/codex-accounts list.
 declare_codex_accounts() {
   printf '%s\n' "$@" > "$HOME_DIR/config/codex-accounts"
@@ -778,6 +911,8 @@ test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_account_list_refusals
 test_account_list_secondmate_needs_its_own_pin
+test_claude_proxy_pin_routes_through_the_proxy_without_recording_the_key
+test_claude_proxy_pin_refusals
 test_no_codex_account_list_keeps_today
 test_codex_account_list_launches_the_named_entry
 test_codex_account_list_refusals

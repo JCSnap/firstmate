@@ -60,7 +60,15 @@
 #     (detach_successor owns the persistence check and failure path). The
 #     session's next park without --restart requests a take-over of its cycle
 #     rather than an ordinary attach; bin/fm-watch-arm.sh's --take-over header owns the
-#     conditions under which that restores a single owner and the fallback;
+#     conditions under which that restores a single owner and the fallback.
+#     Before that pass-through, a main-only close whose every queued row is
+#     routine (bin/fm-wake-defer-lib.sh owns the table) is DEFERRED: the host
+#     starts and verifies the successor, confirms the handling handoff, hands
+#     the recovery marker back as already announced so that successor does not
+#     resurface the rows, logs "deferred", and parks on it. The rows stay
+#     queued for main's next drain. When the oldest queued row reaches the age
+#     bound, the host stops this home's watcher and exits with one
+#     "supervision-host: deferred wakes are due" line, as at the park boundary;
 #   - away (an away record exists): every close goes to the engine.
 # Every turn that starts attended meets that rule again at its start, so a
 # close accepted away whose turn starts attended (the captain returned in
@@ -180,7 +188,9 @@
 # the boundary), FM_SUPERVISION_HOST_TURN_TIMEOUT (1200), FM_SUPERVISION_HOST_ROTATE_TURNS (20:
 # a new engine conversation after this many turns; every main session start
 # also opens a new one), FM_SUPERVISION_HOST_READY_TIMEOUT (25: how long a
-# successor cycle may take to verify), FM_SUPERVISION_HOST_POLL (1).
+# successor cycle may take to verify), FM_SUPERVISION_HOST_POLL (1),
+# FM_SUPERVISION_HOST_DEFER_SECONDS (3600: the age bound for deferred
+# main-only wakes; 0 turns deferral off, any other non-integer is the default).
 # Park duration uses Bash's process-relative SECONDS counter (including Bash
 # 3.2), while durable timestamps still use epoch time. This is not a portable
 # monotonic-clock guarantee. Arm exit probes use ordinary 0.5-second child
@@ -214,6 +224,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-supervisor-target-lib.sh"
 # shellcheck source=bin/fm-warm-compact-lib.sh
 . "$SCRIPT_DIR/fm-warm-compact-lib.sh"
+# shellcheck source=bin/fm-wake-defer-lib.sh
+. "$SCRIPT_DIR/fm-wake-defer-lib.sh"
 
 FIRST_ARM_RESTART=0
 case "${1:-}" in
@@ -243,6 +255,8 @@ ROTATE_TURNS=$(numeric_or "${FM_SUPERVISION_HOST_ROTATE_TURNS:-}" 20)
 READY_TIMEOUT=$(numeric_or "${FM_SUPERVISION_HOST_READY_TIMEOUT:-}" 25)
 POLL=$(numeric_or "${FM_SUPERVISION_HOST_POLL:-}" 1)
 WARM_COMPACT_TICK=$(numeric_or "${FM_WARM_COMPACT_TICK:-}" 60)
+DEFER_SECONDS=${FM_SUPERVISION_HOST_DEFER_SECONDS-3600}
+case "$DEFER_SECONDS" in ''|*[!0-9]*) DEFER_SECONDS=3600 ;; esac
 COOLDOWN=$FM_SUPERVISION_HOST_COOLDOWN
 COOLDOWN_MAX=3600
 AUTOARM_GEN=${FM_SUPERVISION_HOST_AUTOARM_GEN:-}
@@ -287,6 +301,8 @@ SUCCESSOR_PID=
 SUCCESSOR_OUT=
 SUCCESSOR_WATCHER=
 SUCCESSOR_GENERATION=
+# The park-clock second at which wakes this host deferred fall due, or empty.
+DEFER_DUE_AT=
 ENGINE_RUNNING=0
 # The successor arm a predecessor's pass-through left for main, which the
 # first cycle takes over.
@@ -657,13 +673,14 @@ mark_engine_compacted() {  # <ended>
 }
 
 # Wait for the current arm to close. Returns 0 with ARM_TEXT set,
-# or 1 when the park boundary arrives first.
+# 1 when the park boundary arrives first, or 2 when deferred wakes fall due.
 await_close() {
   local i
   while fm_pid_alive "$ARM_PID"; do
     refresh_process "$ARM_PID"
     [ "$READY_PENDING" -eq 0 ] || stream_ready_line
     boundary_reached && return 1
+    deferred_due && return 2
     warm_compact_tick
     # Probe the arm's exit twice a second between POLL-cadence checks, without
     # changing the outer identity refresh, readiness, or boundary cadence.
@@ -686,6 +703,80 @@ await_close() {
   CLOSED_ARM_PID=$ARM_PID
   ARM_PID=
   ARM_OUT=
+  return 0
+}
+
+# True when wakes this host deferred have reached the age bound. A queue main
+# drained meanwhile clears the deadline; newer rows only move it later.
+deferred_due() {
+  local now oldest
+  [ -n "$DEFER_DUE_AT" ] && [ "$SECONDS" -ge "$DEFER_DUE_AT" ] || return 1
+  now=$(date +%s)
+  oldest=$(awk -F '\t' 'NF >= 5 && $1 ~ /^[0-9]+$/ && (o == "" || $1 + 0 < o + 0) { o = $1 } END { print o }' "$FM_WAKE_QUEUE" 2>/dev/null)
+  if [ -z "$oldest" ]; then
+    DEFER_DUE_AT=
+    return 1
+  fi
+  if [ $((oldest + DEFER_SECONDS)) -gt "$now" ]; then
+    DEFER_DUE_AT=$((SECONDS + oldest + DEFER_SECONDS - now))
+    return 1
+  fi
+  return 0
+}
+
+# Hand deferred wakes to main once they are due, the way the park boundary
+# ends: stop this home's arms and watcher and exit with one line. The rows are
+# still queued, so main's drain presents them.
+deferred_due_exit() {
+  local line='supervision-host: deferred wakes are due - routine wakes held back from main reached their age bound; drain, handle, acknowledge, and end the turn, and the next park starts on its own'
+  log_line "deferred-due	after ${DEFER_SECONDS}s"
+  ARM_TEXT=
+  acknowledged_handback "$line"
+  retire_arm "$ARM_PID" "$ARM_OUT"
+  retire_successor
+  ARM_PID=
+  ARM_OUT=
+  "$SCRIPT_DIR/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  emit "$line"
+  exit 0
+}
+
+# Keep a main-only close off main while every row it would show main is routine
+# (bin/fm-wake-defer-lib.sh owns the table). Returns 1, changing nothing, when
+# main must have the close now. Otherwise it parks on a verified successor and
+# hands the recovery marker back as already announced, so that successor does
+# not resurface the rows it leaves queued for main's next drain.
+defer_close() {
+  local line
+  [ "$DEFER_SECONDS" -gt 0 ] || return 1
+  # Every line of the close must be a deferrable reason or a cycle status line.
+  while IFS= read -r line; do
+    case "$line" in
+      ''|'watcher: started '*|'watcher: attached '*) continue ;;
+    esac
+    fm_wake_defer_verdict "$line" "$DEFER_SECONDS" || return 1
+  done <<EOF
+$ARM_TEXT
+EOF
+  host_still_owner || stand_down "this session no longer owns supervision"
+  if ! ARM_OWN_GROUP=1 start_successor "$CLOSED_ARM_PID"; then
+    exit_to_main "the successor watcher cycle could not be verified before deferring this wake; this wake is yours"
+  fi
+  if [ -n "$SUCCESSOR_GENERATION" ]; then
+    if ! "$SCRIPT_DIR/fm-watch-arm.sh" --handling-delivered "$SUCCESSOR_GENERATION" --watcher-pid "$SUCCESSOR_WATCHER" >/dev/null 2>&1 \
+      || ! fm_recovery_marker_handback "$STATE/.watcher-down" >/dev/null 2>&1; then
+      exit_to_main "the deferral handoff to the successor watcher could not be confirmed; this wake is yours"
+    fi
+  fi
+  log_line "deferred	$FM_WAKE_DEFER_WHY	$(printf '%s\n' "$REASON" | head -n 1)"
+  if [ -n "$FM_WAKE_DEFER_OLDEST" ]; then
+    DEFER_DUE_AT=$((SECONDS + FM_WAKE_DEFER_OLDEST + DEFER_SECONDS - $(date +%s)))
+  fi
+  ARM_PID=$SUCCESSOR_PID
+  ARM_OUT=$SUCCESSOR_OUT
+  SUCCESSOR_PID=
+  SUCCESSOR_OUT=
+  ARM_TEXT=
   return 0
 }
 
@@ -1255,7 +1346,12 @@ ARM_OUT=$STARTED_ARM_OUT
 
 while :; do
   boundary_reached && boundary_exit
-  await_close || boundary_exit
+  await_close
+  case $? in
+    0) ;;
+    2) deferred_due_exit ;;
+    *) boundary_exit ;;
+  esac
   REASON=$(printf '%s\n' "$ARM_TEXT" | grep -E '^(signal:|stale:|check:|heartbeat($|:))' || true)
 
   # The away daemon owns triage while its flag exists; the owner stands down.
@@ -1276,6 +1372,10 @@ while :; do
   # unless the supervision session may take it (attended_acceptor).
   if ! fm_afk_contract_away_present "$STATE"; then
     if ! attended_acceptor "$(printf '%s\n' "$REASON" | head -n 1)"; then
+      # A main-only close whose rows are all routine waits for main's next wake.
+      if [ "$ATTENDED_WHY" = main-only ] && defer_close; then
+        continue
+      fi
       log_line "pass-through	attended	$ATTENDED_WHY	$(printf '%s\n' "$REASON" | head -n 1)"
       acknowledged_handback
       if [ "$ATTENDED_WHY" = main-only ]; then
