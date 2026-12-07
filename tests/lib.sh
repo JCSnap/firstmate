@@ -714,6 +714,28 @@ SH
   done
 }
 
+# fm_fake_treehouse_lease <fakebin> [slot]
+# A treehouse stub for spawn suites. `get --lease` names the pool slot the way
+# the real lease does: FM_FAKE_SLOT when set, else the fixed [slot], else
+# FM_FAKE_PANE_PATH, the path the spawn tmux stub reports for the pane. Every
+# other call exits 0.
+fm_fake_treehouse_lease() {
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'fixed_slot=%q\n' "${2:-}"
+    cat <<'SH'
+case "$*" in
+  'get --lease '*)
+    slot=${FM_FAKE_SLOT:-$fixed_slot}
+    printf '%s\n' "${slot:-${FM_FAKE_PANE_PATH:-}}"
+    ;;
+esac
+exit 0
+SH
+  } > "$1/treehouse"
+  chmod +x "$1/treehouse"
+}
+
 # fm_fake_crash_injector <fakebin>
 # Drops an `fm-crash-inject <pid>` shim that a PATH fake calls to simulate a
 # hard crash of the process under test. It SIGKILLs <pid> and then returns only

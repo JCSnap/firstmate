@@ -147,8 +147,10 @@
 #   auto-detected (the paseo and tern markers, like bare hc markers, leak into
 #   every descendant process). An app-detected hc also records its signal in
 #   meta's backend_detect= line.
-#   Herdr leases its slot durably (treehouse get --lease) and moves the pane's
-#   top-level shell into it, because a restart restores that shell's cwd.
+#   Every shell-pane backend leases its slot durably (treehouse get --lease)
+#   and moves the pane's top-level shell into it. No interactive Treehouse
+#   subshell runs in the pane, so no auto-return races teardown's reap, and a
+#   Herdr restart restores the task copy as the shell's cwd.
 #   codex-app is not a known backend yet; docs/codex-app-backend.md owns that
 #   blocked backend contract. Default tmux spawns do not write backend= to meta;
 #   absent backend= means tmux. Orca, cmux, paseo, tern, and hc do not support
@@ -232,8 +234,8 @@
 #   the next spawn's claim replaces it. A fresh polytoken spawn that fails and
 #   leaves no task record restores the pool as it found it: it retakes that lock
 #   once to drop its claim after metadata publication too, and before its launch
-#   is delivered it closes the endpoint whose `treehouse get` shell leases the
-#   slot and removes the wiring, task temp root, and staged launch file it wrote.
+#   is delivered it closes the endpoint it opened, returns the slot it leased,
+#   and removes the wiring, task temp root, and staged launch file it wrote.
 #   The local root is whatever bin/fm-wake-lib.sh's
 #   fm_firstmate_root_home resolves, so a home seeded from another machine anchors
 #   that lock itself rather than failing to resolve one;
@@ -353,18 +355,14 @@
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
 #   git worktree root distinct from both the spawning project and its repository's
 #   primary checkout, including when the spawning project is a linked worktree.
-#   On the backends that discover that path by reading the task pane's own cwd,
-#   the same isolation test screens every read: a pane still showing the project
-#   or the repository primary while `treehouse get` prepares the slot is waited
-#   out as a transient rather than adopted and then refused, so a home that is
-#   itself a linked worktree of the project repository still launches. A pane
-#   that never reaches an isolated worktree refuses at the end of that wait,
-#   naming the last path seen and why it was rejected.
-#   The root home acquires every task slot (the pane's `treehouse get` and the
-#   Herdr and t3code durable leases alike) from Treehouse's default pool; a
-#   local secondmate home passes `--root` so its slot comes from a pool outside
-#   the Firstmate home and is a worktree of that home's own clone, never
-#   another home's (bin/fm-wake-lib.sh's fm_treehouse_spawn_root owns the choice).
+#   The leased path is tested before the pane is moved into it, and the pane's
+#   own cwd must then equal that exact path before any harness starts, so a
+#   stale or transient pane read is waited out rather than adopted.
+#   The root home acquires every task slot's durable lease from Treehouse's
+#   default pool; a local secondmate home passes `--root` so its slot comes
+#   from a pool outside the Firstmate home and is a worktree of that home's own
+#   clone, never another home's (bin/fm-wake-lib.sh's fm_treehouse_spawn_root
+#   owns the choice).
 #   That placement is proven only at launch. Every ship or scout therefore
 #   receives `FM_TASK_ID=<task-id>` before launch, on the same backend-specific
 #   environment channel as GOTMPDIR, and bin/fm-test-run.sh refuses to execute the
@@ -1734,7 +1732,7 @@ T3CODE_CREATE_UNCERTAIN=0
 T3CODE_LAUNCH_UNCONFIRMED=0
 T3CODE_PROJECT_ID=
 T3CODE_MODEL_SELECTION=
-HERDR_LEASED=0
+SLOT_LEASED=0
 HERDR_PROJECTION_ABORT_CLEANUP=0
 HERDR_PROJECTION_ABORT_SESSION=
 HERDR_PROJECTION_ABORT_TASK_PANE=
@@ -1967,9 +1965,9 @@ spawn_abort_cleanup() {
     fm_lock_release "$SPAWN_META_LOCK" || true
   fi
   # A fresh polytoken spawn that fails and leaves no record must leave the pool
-  # as it found it. Before its launch is delivered, the endpoint it opened holds nothing but
-  # the shell whose `treehouse get` leases the slot, so closing it returns the
-  # slot to the pool and leaves no window or tab for a retry to trip over; the
+  # as it found it. Before its launch is delivered, the endpoint it opened holds
+  # nothing but a shell, so closing it leaves no window or tab for a retry to
+  # trip over and lets the lease return below hand the slot back; the
   # Firstmate wiring, task temp root, and staged launch file it wrote go with it.
   # Once a launch was delivered into an endpoint still open, a worker may be
   # running there, so those stay for the operator, as the refusal says.
@@ -2016,19 +2014,19 @@ spawn_abort_cleanup() {
       fi
     fi
   fi
-  # A durable Herdr lease outlives the pane, unlike the process lease the
+  # A durable lease outlives the endpoint, unlike the process lease the
   # interactive command used to take, so an abort that leaves no record returns
-  # it, whether or not the launch was sent. Only a pane Herdr reports gone and a
-  # copy with no uncommitted work prove nothing is left to inspect there; any
-  # other keeps the lease and names the command, as the pane used to hold the
-  # slot for the operator.
-  if [ "$HERDR_LEASED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${WT:-}" ] &&
+  # it, whether or not the launch was sent. Only an endpoint its backend reports
+  # gone and a copy with no uncommitted work prove nothing is left to inspect
+  # there; any other keeps the lease and names the command, as the pane used to
+  # hold the slot for the operator.
+  if [ "$SLOT_LEASED" = 1 ] && [ "$status" -ne 0 ] && [ -n "${WT:-}" ] &&
     [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
-    HERDR_LEASED=0
-    local herdr_slot_status
-    if [ "$SPAWN_ENDPOINT_CLOSED" = 1 ] && fm_backend_herdr_endpoint_confirmed_gone "${T:-}" &&
-      herdr_slot_status=$(git -C "$WT" status --porcelain --untracked-files=all 2>/dev/null) &&
-      [ -z "$herdr_slot_status" ] &&
+    SLOT_LEASED=0
+    local leased_slot_status
+    if [ "$SPAWN_ENDPOINT_CLOSED" = 1 ] && fm_backend_endpoint_confirmed_gone "$BACKEND" "${T:-}" &&
+      leased_slot_status=$(git -C "$WT" status --porcelain --untracked-files=all 2>/dev/null) &&
+      [ -z "$leased_slot_status" ] &&
       (cd "$PROJ_ABS" && treehouse return --force "$WT") >/dev/null 2>&1; then
       :
     else
@@ -4664,15 +4662,6 @@ real_path_or_raw() { # <path>
 # SPAWN_WT_TOP is left holding the worktree root the check read, and
 # SPAWN_WT_REASON a short phrase naming why a rejected path failed, both for
 # the refusal messages.
-#
-# The worktree-discovery poll below reads this same predicate, so it can never
-# adopt a path the guard would then refuse. That matters because a pane's cwd
-# read is a snapshot of whatever process is in the foreground: while `treehouse
-# get` is still fetching and checking a slot out, it reports the REPOSITORY's
-# primary checkout as its own cwd. That path differs from a linked spawning
-# project, so a poll comparing only against the project accepted it, and the
-# guard then refused a launch whose slot treehouse went on to create normally.
-# A read like that is a transient, not a destination: the poll keeps waiting.
 SPAWN_WT_TOP=
 SPAWN_WT_REASON=
 spawn_worktree_isolated() { # <path>
@@ -4744,7 +4733,7 @@ spawn_endpoint_hint() {
 validate_spawn_worktree() { # <source> <inspect-target>
   local source=$1 inspect_target=$2
   if ! spawn_worktree_isolated "$WT"; then
-    echo "error: $source did not yield an isolated worktree (resolved '$WT'; worktree root '${SPAWN_WT_TOP:-none}'; spawning project '$PROJ_ABS'); refusing to launch to avoid tangling the primary checkout. Inspect target $inspect_target" >&2
+    echo "error: $source did not yield an isolated worktree (resolved '$WT': ${SPAWN_WT_REASON:-rejected}; worktree root '${SPAWN_WT_TOP:-none}'; spawning project '$PROJ_ABS'); refusing to launch to avoid tangling the primary checkout. Inspect target $inspect_target" >&2
     exit 1
   fi
 }
@@ -5611,20 +5600,24 @@ spawn_send_key() { # <target> <key>
 }
 
 # Lease the task copy durably instead of typing the interactive `treehouse get`
-# into the pane. That command runs a subshell, so the later `cd` lands inside
-# it and the pane's top-level shell stays in the project; Herdr restores a pane
-# from that top-level shell's cwd, so a host restart reopened every worker in
-# the primary clone. A durable lease needs no subshell, which lets the cd in
-# spawn_enter_recorded_worktree move the top-level shell itself. A lease
+# into the pane, on every shell-pane backend. That command runs a subshell that
+# auto-returns the slot when it exits: teardown's process reap kills the
+# subshell, Treehouse starts its reset while the reap is still running, and a
+# later reap pass kills `git read-tree -u` halfway, which leaves the copy's
+# files at the default branch while its index and HEAD keep the task commit.
+# The subshell also kept the pane's top-level shell in the project, and Herdr
+# restores a pane from that shell's cwd. A durable lease needs no subshell, so
+# teardown's own return is the only reset and the cd in
+# spawn_enter_recorded_worktree moves the top-level shell itself. A lease
 # outlives its pane, so an aborted spawn returns it (spawn_abort_cleanup) and
 # bin/fm-teardown.sh returns it for a finished task.
-spawn_lease_herdr_slot() {
+spawn_lease_slot() {
   WT=$(cd "$PROJ_ABS" && spawn_treehouse get --lease --lease-holder "$ID") || {
     echo "error: treehouse get --lease failed to lease a worktree for $ID from $PROJ_ABS; $(spawn_endpoint_hint)" >&2
     exit 1
   }
   [ -n "$WT" ] || { echo "error: treehouse get --lease did not report a worktree for $ID" >&2; exit 1; }
-  HERDR_LEASED=1
+  SLOT_LEASED=1
   validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS)"
 }
 
@@ -5652,17 +5645,17 @@ spawn_assert_agent_worktree() {
   [ "$KIND" = secondmate ] && return 0
   case "$BACKEND" in orca|t3code) return 0 ;; esac
   expected=$(real_path_or_raw "$WT")
-  # The out-of-pane Herdr lease no longer waits for the new shell to process
+  # The out-of-pane lease no longer waits for the new shell to process
   # treehouse get. Allow its former minute of startup tolerance here, and
   # repeat the idempotent cd once in case input arrived before shell readiness.
-  [ "$BACKEND" != herdr ] || last_poll=120
+  if [ "$BACKEND" = herdr ] || [ "$RELAUNCH" -eq 0 ]; then last_poll=120; fi
   for i in $(seq 0 "$last_poll"); do
     [ "$i" -eq 0 ] || sleep 0.5
     seen=$(spawn_current_path "$WT_TARGET" || true)
     if [ -n "$seen" ] && [ "$(real_path_or_raw "$seen")" = "$expected" ]; then
       return 0
     fi
-    if [ "$BACKEND" = herdr ] && [ "$i" -eq 20 ]; then
+    if [ "$last_poll" -gt 20 ] && [ "$i" -eq 20 ]; then
       spawn_enter_recorded_worktree
     fi
   done
@@ -6162,85 +6155,15 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # A t3code slot was leased and validated in its target branch above.
   if [ "$BACKEND" = t3code ]; then
     :
-  elif [ "$BACKEND" = herdr ]; then
-    spawn_lease_herdr_slot
   else
-    if [ -n "$SPAWN_TREEHOUSE_ROOT" ]; then
-      spawn_send_text_line "$WT_TARGET" "treehouse --root $(shell_quote "$SPAWN_TREEHOUSE_ROOT") get"
-    else
-      spawn_send_text_line "$WT_TARGET" 'treehouse get'
-    fi
-
-    # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
-    # Target the stable window id, not the name: if the name is ever lost (e.g. an
-    # automatic-rename slips through), display-message -t <bad-name> falls back to the
-    # active client's window, which would misread firstmate's OWN pane path as the
-    # worktree and tangle a hook into the primary checkout. The window id never lies.
-    # The project comparison is physical: spawn_worktree_isolated screens each
-    # read against PROJ_ABS_REAL, not PROJ_ABS, because a symlinked project prefix
-    # would otherwise make the pane's OS-level cwd read differ from PROJ_ABS on
-    # the very first poll, before the pane has actually moved.
-    #
-    # A single read that already looks isolated is not proof the pane settled
-    # there: on some tmux/WSL setups a brand-new window's pane_current_path
-    # transiently reports an unrelated stale path (seen live as another real git
-    # checkout entirely) before the shell catches up with treehouse get's cd. That
-    # stale path passes spawn_worktree_isolated too (it resolves to a real,
-    # distinct worktree top-level), so accepting it on one read alone silently
-    # records the wrong worktree= in state/<id>.meta. Require two consecutive
-    # reads to agree on the same isolated path before accepting it; a mismatch
-    # just becomes the new candidate rather than resetting the wait, so a pane
-    # that is already settled by the first real read only costs the one existing
-    # inter-poll sleep as confirmation, not a whole extra cycle on top.
-    #
-    # Every candidate is screened with the isolation guard's own predicate, so a
-    # read of the project itself or of the repository primary checkout is treated
-    # as the transient it is and the wait continues, instead of being adopted and
-    # then refused by the guard.
-    # A candidate the screen rejects is never adopted, so a host where the pane
-    # never reaches an isolated worktree spends the whole window before refusing.
-    # That wait is deliberate - telling a transient apart from a terminal
-    # misconfiguration would need machinery this path does not want - so the
-    # refusal has to be self-explaining instead: carry the last path seen and the
-    # reason it was rejected, and report both at the deadline.
-    candidate=""
-    last_seen=""
-    last_reason="the pane reported no path"
-    for _ in $(seq 1 60); do
-      p=$(spawn_current_path "$WT_TARGET" || true)
-      [ -z "$p" ] || last_seen="$p"
-      if [ -n "$p" ] && spawn_worktree_isolated "$p"; then
-        p_real=$(real_path_or_raw "$p")
-        last_reason="it is an isolated worktree, but no second read agreed with it"
-        if [ -n "$candidate" ] && [ "$p_real" = "$candidate" ]; then
-          WT="$p"
-          break
-        fi
-        candidate="$p_real"
-      else
-        candidate=""
-        [ -z "$p" ] || last_reason=$SPAWN_WT_REASON
-      fi
-      sleep 1
-    done
-    if [ -z "$WT" ]; then
-      echo "error: treehouse get did not enter an isolated worktree within 60s (last seen '${last_seen:-none}': $last_reason; spawning project '$PROJ_ABS'); $(spawn_endpoint_hint)" >&2
-      exit 1
-    fi
-
-    if spawn_endpoint_closes_on_abort; then
-      validate_spawn_worktree "treehouse get" "$WT ($(spawn_endpoint_hint))"
-    else
-      validate_spawn_worktree "treehouse get" "$T"
-    fi
+    spawn_lease_slot
   fi
 
-  # Claim the pool slot for this task. Except on Herdr, whose slot
-  # spawn_lease_herdr_slot leased durably, the interactive `treehouse get` sent
-  # to the pane above records only a process lease, so Treehouse cannot say
-  # which task a slot belongs to once that task's worker exits - and that is
-  # exactly when the slot is handed on and this task's worktree= line goes
-  # stale. The claim is what lets
+  # Claim the pool slot for this task. spawn_lease_slot records this task as
+  # the lease holder, but Treehouse forgets the holder once the slot is
+  # returned and handed on, and that is exactly when this task's worktree= line
+  # goes stale; workers spawned before every backend leased hold only a
+  # process lease. The claim is what lets
   # bin/fm-teardown.sh leave a slot that has since been reassigned untouched, so
   # a slot that cannot be claimed is refused here, at the cheapest point, rather
   # than launching a worker whose slot teardown could later release out from

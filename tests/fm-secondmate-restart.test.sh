@@ -942,7 +942,7 @@ test_t3_mate_stays_on_the_nudge_path() {
   dir=$(new_case t3-mate)
   add_repo_backed_mate "$dir" sm1 claude t3code
   printf 't3_thread_id=thread-sm1\nt3_project_id=proj-1\n' >> "$dir/home/state/sm1.meta"
-  fm_fake_exit0 "$dir/fakebin" treehouse
+  fm_fake_treehouse_lease "$dir/fakebin"
   t3_fake_start "$dir/t3-server"
   t3_fake_case "$dir/t3"
   FM_T3_HOME="$dir/sm1-home" t3_fake_set '

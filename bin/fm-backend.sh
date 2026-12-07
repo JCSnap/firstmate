@@ -1713,6 +1713,22 @@ fm_backend_agent_alive() {  # <backend> <target>
   esac
 }
 
+# fm_backend_endpoint_confirmed_gone: 0 only when the backend proves the exact
+# recorded endpoint no longer exists. Herdr answers through its structured pane
+# presence; every other backend needs fm_backend_agent_state's authoritative
+# `missing`. A dead, ambiguous, unreadable, or unverified endpoint is not
+# proof, so a caller that would release a resource on this answer keeps it.
+fm_backend_endpoint_confirmed_gone() {  # <backend> <target>
+  local backend=$1 target=$2
+  [ -n "$target" ] || return 1
+  if [ "$backend" = herdr ]; then
+    fm_backend_source herdr || return 1
+    fm_backend_herdr_endpoint_confirmed_gone "$target"
+    return
+  fi
+  [ "$(fm_backend_agent_state "$backend" "$target")" = missing ]
+}
+
 # --- native event push (backend-extensible) ---------------------------------
 #
 # The watcher's event-wait splice (bin/fm-watch.sh) is backend-agnostic: it asks

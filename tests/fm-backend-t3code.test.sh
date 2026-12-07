@@ -23,7 +23,7 @@ command -v node >/dev/null 2>&1 || { echo "skip: node absent"; exit 0; }
 TMP_ROOT=$(fm_test_tmproot fm-backend-t3code-tests)
 FAKEBIN=$(fm_fakebin "$TMP_ROOT")
 # Lifecycle cases install their own recording stub before this dependency stub.
-fm_fake_exit0 "$FAKEBIN" treehouse
+fm_fake_treehouse_lease "$FAKEBIN"
 export PATH="$FAKEBIN:$PATH"
 t3_fake_start "$TMP_ROOT/server"
 WATCH_PID=
